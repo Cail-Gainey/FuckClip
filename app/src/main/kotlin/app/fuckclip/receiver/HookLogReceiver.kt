@@ -10,6 +10,7 @@ import app.fuckclip.data.SettingsRepository
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * Broadcast receiver listening for hook interception events and rule updates originating from system services.
@@ -28,7 +29,15 @@ class HookLogReceiver : BroadcastReceiver(), KoinComponent {
                 val pkg = intent.getStringExtra("pkg") ?: return
                 val readRule = intent.getIntExtra("readRule", WhitelistRule.RULE_REQUEST)
                 val writeRule = intent.getIntExtra("writeRule", WhitelistRule.RULE_REQUEST)
-                repository.setPackageRule(pkg, readRule, writeRule)
+
+                val pendingResult = goAsync()
+                ruleSyncExecutor.execute {
+                    try {
+                        repository.persistRuleFromHook(pkg, readRule, writeRule)
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
             }
             ACTION_HOOK_LOG -> {
                 val pkg = intent.getStringExtra("pkg") ?: return
@@ -64,6 +73,10 @@ class HookLogReceiver : BroadcastReceiver(), KoinComponent {
     }
 
     companion object {
+        private val ruleSyncExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "FuckClipRuleSyncReceiver").apply { isDaemon = true }
+        }
+
         /**
          * Broadcast action indicating a clipboard hook interception or access event.
          *
