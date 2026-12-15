@@ -37,6 +37,12 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <provider
+            android:name=".provider.RuleSyncProvider"
+            android:authorities="${applicationId}.rule_sync"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
         <activity
             android:name=".ui.MainActivity"
             android:configChanges="locale|layoutDirection|screenLayout|orientation|screenSize"
