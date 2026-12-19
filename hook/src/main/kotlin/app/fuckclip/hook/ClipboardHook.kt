@@ -64,11 +64,13 @@ internal class ClipboardHook(
     private val scannedClasses = HashSet<Class<*>>()
 
     /**
-     * In-memory cache of rules updated via dialog checkbox during this process lifecycle.
+     * In-memory cache of rules updated via dialog checkbox until remote preferences are updated.
      *
-     * 进程生命周期内通过弹窗复选框更新的临时规则内存缓存。
+     * 通过弹窗复选框更新后的临时规则内存缓存，远程配置更新后自动让位于远程配置。
      */
-    private val rememberedRules = HashMap<String, Pair<Int, Int>>()
+    private val rememberedRules = HashMap<String, RememberedRule>()
+
+    private val ruleSyncDispatcher = RuleSyncDispatcher(module, ::getSystemContext)
 
     private val promptManager = ClipboardPromptManager(
         hook = this,
@@ -380,13 +382,22 @@ internal class ClipboardHook(
                 return WhitelistRule.RULE_ALLOW
             }
 
+            val rawWhitelist = prefs.getString(PrefKeys.KEY_WHITELIST, null)
+            val currentRevision = prefs.getLong(PrefKeys.KEY_RULES_REVISION, 0L)
+
             synchronized(rememberedRules) {
-                rememberedRules[packageName]?.let {
-                    return if (isWrite) it.second else it.first
+                val remembered = rememberedRules[packageName]
+                if (remembered != null) {
+                    if (rawWhitelist != remembered.baseRemoteWhitelist ||
+                        currentRevision != remembered.baseRulesRevision
+                    ) {
+                        rememberedRules.remove(packageName)
+                    } else {
+                        return if (isWrite) remembered.writeRule else remembered.readRule
+                    }
                 }
             }
 
-            val rawWhitelist = prefs.getString(PrefKeys.KEY_WHITELIST, null)
             if (!rawWhitelist.isNullOrBlank()) {
                 val array = JSONArray(rawWhitelist)
                 for (i in 0 until array.length()) {
@@ -405,28 +416,12 @@ internal class ClipboardHook(
     }
 
     /**
-     * Broadcasts updated permission rules for [packageName] to the manager app.
+     * Persists updated permission rules for [packageName] to the manager app via ContentProvider with broadcast fallback.
      *
-     * 向管理器应用广播发送指定 [packageName] 更新后的权限规则。
+     * 优先通过 ContentProvider 将指定 [packageName] 更新后的权限规则同步持久化至管理器应用，失败时回退为显式前台广播。
      */
     internal fun broadcastRuleUpdate(packageName: String, readRule: Int, writeRule: Int) {
-        try {
-            val context = getSystemContext() ?: return
-            val intent = Intent(ModuleConstants.ACTION_UPDATE_RULE).apply {
-                setPackage(ModuleConstants.APPLICATION_ID)
-                putExtra("pkg", packageName)
-                putExtra("readRule", readRule)
-                putExtra("writeRule", writeRule)
-            }
-            val token = Binder.clearCallingIdentity()
-            try {
-                context.sendBroadcast(intent)
-            } finally {
-                Binder.restoreCallingIdentity(token)
-            }
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "Failed sending rule update broadcast", t)
-        }
+        ruleSyncDispatcher.dispatchRuleUpdate(packageName, readRule, writeRule)
     }
 
     /**

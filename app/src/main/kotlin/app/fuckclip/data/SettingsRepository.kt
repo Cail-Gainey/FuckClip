@@ -34,7 +34,17 @@ class SettingsRepository(
         encodeDefaults = true
     }
 
+    @Volatile
     private var xposedService: XposedService? = null
+
+    private val remoteSyncLock = Object()
+
+    @Volatile
+    private var remoteSynced: Boolean = (overridePrefs != null)
+
+    private val localPreferences: SharedPreferences by lazy {
+        overridePrefs ?: context.getSharedPreferences(PrefKeys.PREFS_GROUP, Context.MODE_PRIVATE)
+    }
 
     private val _isActivated = MutableStateFlow(false)
 
@@ -127,7 +137,7 @@ class SettingsRepository(
     val readToleranceCount: StateFlow<Int> = _readToleranceCount.asStateFlow()
 
     // Sub-domain stores
-    private val whitelistStore = WhitelistStore(::getActivePreferences, json)
+    private val whitelistStore = WhitelistStore({ localPreferences }, ::getRemotePreferencesOrNull, json)
     private val themeStore = ThemeSettingsStore(::getActivePreferences)
     private val hookLogStore = HookLogStore()
     private val updateStore = UpdateSettingsStore(::getActivePreferences)
@@ -195,15 +205,20 @@ class SettingsRepository(
         initXposedService()
     }
 
-    private fun getActivePreferences(): SharedPreferences {
+    private fun getRemotePreferencesOrNull(): SharedPreferences? {
         if (overridePrefs != null) return overridePrefs
+        if (!remoteSynced) return null
         return xposedService?.let { service ->
             try {
                 service.getRemotePreferences(PrefKeys.PREFS_GROUP)
             } catch (_: Throwable) {
                 null
             }
-        } ?: context.getSharedPreferences(PrefKeys.PREFS_GROUP, Context.MODE_PRIVATE)
+        }
+    }
+
+    private fun getActivePreferences(): SharedPreferences {
+        return getRemotePreferencesOrNull() ?: localPreferences
     }
 
     private fun loadInitialLocalPreferences() {
@@ -228,19 +243,26 @@ class SettingsRepository(
         try {
             XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
                 override fun onServiceBind(service: XposedService) {
-                    xposedService = service
                     _isActivated.value = true
                     try {
                         _frameworkName.value = service.frameworkName
                         _frameworkVersion.value = service.frameworkVersion
                     } catch (_: Throwable) {}
 
-                    // Sync remote preferences state
-                    syncPreferences(service)
+                    // Complete remote merge before exposing xposedService to prevent cold-start overwrites.
+                    val synced = syncPreferences(service)
+                    synchronized(remoteSyncLock) {
+                        xposedService = service
+                        remoteSynced = synced
+                        remoteSyncLock.notifyAll()
+                    }
                 }
 
                 override fun onServiceDied(service: XposedService) {
-                    xposedService = null
+                    synchronized(remoteSyncLock) {
+                        xposedService = null
+                        remoteSynced = false
+                    }
                     _isActivated.value = false
                     _frameworkName.value = null
                     _frameworkVersion.value = null
@@ -251,8 +273,8 @@ class SettingsRepository(
         }
     }
 
-    private fun syncPreferences(service: XposedService) {
-        try {
+    private fun syncPreferences(service: XposedService): Boolean {
+        return try {
             val remotePrefs = service.getRemotePreferences(PrefKeys.PREFS_GROUP)
             _masterEnabled.value = remotePrefs.getBoolean(PrefKeys.KEY_MASTER_ENABLED, _masterEnabled.value)
             _selectedLanguageTag.value = remotePrefs.getString(PrefKeys.KEY_SELECTED_LANGUAGE, _selectedLanguageTag.value) ?: ""
@@ -265,10 +287,13 @@ class SettingsRepository(
                 _readToleranceCount.value
             )
 
-            whitelistStore.sync(remotePrefs)
+            val whitelistSynced = whitelistStore.sync(remotePrefs)
             themeStore.sync(remotePrefs)
             updateStore.sync(remotePrefs)
-        } catch (_: Throwable) {}
+            whitelistSynced
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -298,8 +323,49 @@ class SettingsRepository(
      *
      * 更新或创建指定 [packageName] 的权限规则。
      */
-    fun setPackageRule(packageName: String, readRule: Int, writeRule: Int) =
+    fun setPackageRule(packageName: String, readRule: Int, writeRule: Int) {
         whitelistStore.setPackageRule(packageName, readRule, writeRule)
+    }
+
+    /**
+     * Persists a rule update originating from the system hook, waiting briefly for XposedService binding on cold start.
+     *
+     * 持久化来自系统钩子的规则更新；冷启动若尚未绑定 XposedService，则短暂等待绑定完成并合并写入远程配置。
+     */
+    fun persistRuleFromHook(
+        packageName: String,
+        readRule: Int,
+        writeRule: Int,
+        waitTimeoutMs: Long = 6_000L
+    ): Boolean {
+        if (whitelistStore.setPackageRule(packageName, readRule, writeRule, syncCommit = true)) {
+            return true
+        }
+
+        val deadline = System.currentTimeMillis() + waitTimeoutMs
+        synchronized(remoteSyncLock) {
+            while (!remoteSynced) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                try {
+                    remoteSyncLock.wait(remaining)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+
+        val remotePrefs = getRemotePreferencesOrNull() ?: return false
+        if (whitelistStore.hasPendingUpdates()) {
+            return try {
+                whitelistStore.sync(remotePrefs) && !whitelistStore.hasPendingUpdates()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        return true
+    }
 
     /**
      * Retrieves the permission rule configured for the specified [packageName].

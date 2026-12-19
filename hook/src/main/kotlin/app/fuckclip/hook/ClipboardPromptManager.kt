@@ -24,7 +24,7 @@ internal class ClipboardPromptManager(
     private val hook: ClipboardHook,
     private val module: XposedModule,
     private val rogueLimiter: RogueAppLimiter,
-    private val rememberedRules: HashMap<String, Pair<Int, Int>>
+    private val rememberedRules: HashMap<String, RememberedRule>
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val pendingQueue = ArrayList<PendingRequest>()
@@ -211,8 +211,23 @@ internal class ClipboardPromptManager(
         }
 
         if (remember) {
+            val remotePrefs = try {
+                module.getRemotePreferences(PrefKeys.PREFS_GROUP)
+            } catch (_: Throwable) {
+                null
+            }
+            val baseRemoteWhitelist = remotePrefs?.getString(PrefKeys.KEY_WHITELIST, null)
+            val baseRulesRevision = remotePrefs?.getLong(PrefKeys.KEY_RULES_REVISION, 0L) ?: 0L
             val currentPair = synchronized(rememberedRules) {
-                rememberedRules[pending.packageName] ?: getRulePairFromPrefs(pending.packageName)
+                val remembered = rememberedRules[pending.packageName]
+                if (remembered != null &&
+                    baseRemoteWhitelist == remembered.baseRemoteWhitelist &&
+                    baseRulesRevision == remembered.baseRulesRevision
+                ) {
+                    Pair(remembered.readRule, remembered.writeRule)
+                } else {
+                    getRulePairFromPrefs(pending.packageName)
+                }
             }
             val updatedPair = if (pending.isWrite) {
                 currentPair.copy(second = decidedRule)
@@ -220,7 +235,12 @@ internal class ClipboardPromptManager(
                 currentPair.copy(first = decidedRule)
             }
             synchronized(rememberedRules) {
-                rememberedRules[pending.packageName] = updatedPair
+                rememberedRules[pending.packageName] = RememberedRule(
+                    readRule = updatedPair.first,
+                    writeRule = updatedPair.second,
+                    baseRemoteWhitelist = baseRemoteWhitelist,
+                    baseRulesRevision = baseRulesRevision
+                )
             }
             hook.broadcastRuleUpdate(pending.packageName, updatedPair.first, updatedPair.second)
         }
